@@ -253,9 +253,10 @@ $CheckBlock = {
     $ErrorActionPreference = 'SilentlyContinue'
     $r = [ordered]@{
         Host = $env:COMPUTERNAME; IPAddress = $null; OS = $null; OSBuild = $null; UBR = $null; Build = $null; IsServer = $null
-        IISInstalled = $false; ASPNETEnabled = $false
+        IISInstalled = $false; IISRunning = $false; ASPNETEnabled = $false
         NetFx4Release = $null; NetFx4Product = $null; NetFx35Present = $false; Components = @()
-        Http2 = $null; Http3 = $null; IISHttpsBindings = 0; HttpSysSslBindings = 0
+        AppPoolRuntimes = ''; AspNet4Reachable = $false; AspNet2Reachable = $false
+        Http2 = $null; Http3 = $null; IISHttpsBindings = 0; HttpSysSslBindings = 0; ListenerCheck = $false; ListeningTlsPorts = ''; OtherTlsPorts = ''
         WebConfigs = @(); PendingReboot = $false; InstalledKBs = @()
         CVEs = @(); IoC = @(); Overall = 'UNKNOWN'
     }
@@ -338,24 +339,63 @@ $CheckBlock = {
     }
 
     # --- IIS / ASP.NET ---
-    $r.IISInstalled = [bool](Get-Service W3SVC)
+    $svc = Get-Service W3SVC
+    $r.IISInstalled = [bool]$svc
+    $r.IISRunning   = [bool]($svc -and "$($svc.Status)" -eq 'Running')
     $comp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\InetStp\Components'
-    if ($comp.ASPNET -eq 1 -or $comp.NetFxExtensibility45 -eq 1 -or $comp.ASPNET45 -eq 1) { $r.ASPNETEnabled = $true }
+    # ".NET Extensibility" (NetFxExtensibility45) alone does not map .aspx pages and is not counted.
+    $aspx4 = ($comp.ASPNET45 -eq 1); $aspx2 = ($comp.ASPNET -eq 1)
+    $usedRuntimes = @()
+    $iisHttpsPorts = @()
 
     $roots = @()
     $ahc = "$env:WINDIR\System32\inetsrv\config\applicationHost.config"
     if (Test-Path $ahc) {
         try {
             $ahcText = Get-Content $ahc -Raw
-            if (-not $r.ASPNETEnabled -and $r.IISInstalled -and $ahcText -match 'aspnet_isapi|ManagedPipelineHandler') { $r.ASPNETEnabled = $true }
             $x = [xml]$ahcText
+            # .aspx handler mappings per CLR version (preCondition runtimeVersionv4.0 / v2.0; none = both)
+            $aspx4 = $false; $aspx2 = $false
+            foreach ($m in [regex]::Matches($ahcText, '<add\b[^>]*\bpath\s*=\s*"\*\.aspx"[^>]*>')) {
+                if ($m.Value -match 'runtimeVersionv2\.0') { $aspx2 = $true }
+                elseif ($m.Value -match 'runtimeVersionv4\.0') { $aspx4 = $true }
+                else { $aspx2 = $true; $aspx4 = $true }
+            }
+            # CLR version of the application pools that sites/applications actually use ('' = No Managed Code)
+            $pd = $x.SelectSingleNode('//applicationPools/applicationPoolDefaults')
+            $defRt = if ($pd -and $pd.HasAttribute('managedRuntimeVersion')) { $pd.GetAttribute('managedRuntimeVersion') } else { 'v4.0' }
+            $poolRt = @{}
+            foreach ($pn in $x.SelectNodes('//applicationPools/add')) {
+                $poolRt[$pn.GetAttribute('name')] = if ($pn.HasAttribute('managedRuntimeVersion')) { $pn.GetAttribute('managedRuntimeVersion') } else { $defRt }
+            }
+            $gd = $x.SelectSingleNode('//sites/applicationDefaults')
+            $gPool = if ($gd -and $gd.HasAttribute('applicationPool')) { $gd.GetAttribute('applicationPool') } else { 'DefaultAppPool' }
+            foreach ($site in $x.SelectNodes('//sites/site')) {
+                $sd = $site.SelectSingleNode('applicationDefaults')
+                $sPool = if ($sd -and $sd.HasAttribute('applicationPool')) { $sd.GetAttribute('applicationPool') } else { $gPool }
+                foreach ($app in $site.SelectNodes('application')) {
+                    $pool = if ($app.HasAttribute('applicationPool')) { $app.GetAttribute('applicationPool') } else { $sPool }
+                    $rt = $poolRt[$pool]; if ($null -eq $rt) { $rt = $defRt }
+                    $usedRuntimes += $rt
+                }
+            }
             foreach ($vd in $x.SelectNodes('//sites/site/application/virtualDirectory')) {
                 $p = [Environment]::ExpandEnvironmentVariables("$($vd.physicalPath)")
                 if ($p) { $roots += $p.TrimEnd('\', '/') }
             }
+            $iisHttpsPorts = @($x.SelectNodes("//sites/site/bindings/binding[@protocol='https']") | ForEach-Object {
+                if ("$($_.bindingInformation)" -match ':(\d+):[^:]*$') { [int]$Matches[1] } } | Select-Object -Unique)
             $r.IISHttpsBindings = @($x.SelectNodes("//sites/site/bindings/binding[@protocol='https']")).Count
         } catch {}
+    } elseif ($r.IISInstalled) {
+        $usedRuntimes = @('v4.0')   # config unreadable: assume the IIS default
     }
+    $usedRuntimes = @($usedRuntimes | Select-Object -Unique)
+    $r.AppPoolRuntimes = (@($usedRuntimes | ForEach-Object { if ($_) { $_ } else { 'NoManagedCode' } }) | Sort-Object -Unique) -join ','
+    # ASP.NET is reachable for a CLR version when IIS runs, an .aspx handler exists for it and an app pool uses it
+    $r.AspNet4Reachable = $r.IISRunning -and $aspx4 -and ($usedRuntimes -contains 'v4.0')
+    $r.AspNet2Reachable = $r.IISRunning -and $aspx2 -and ($usedRuntimes -contains 'v2.0')
+    $r.ASPNETEnabled = $aspx4 -or $aspx2
     # Drop nested roots (they are covered by the recursive scan of their parent)
     $uniqueRoots = @()
     foreach ($p in ($roots | Sort-Object Length -Unique)) {
@@ -366,10 +406,33 @@ $CheckBlock = {
     $hp = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\HTTP\Parameters'
     $r.Http2 = if ($null -ne $hp.EnableHttp2Tls -and [int]$hp.EnableHttp2Tls -eq 0) { 'Off' } else { 'On' }
     $r.Http3 = if ($null -eq $hp.EnableHttp3) { 'Default' } elseif ([int]$hp.EnableHttp3 -eq 0) { 'Off' } else { 'On' }
+    # One block per registered HTTPS binding; per-binding "Disable HTTP2" / "Disable QUIC" flags (English netsh output)
+    $blocks = @(); $b = $null
     try {
-        $ssl = @(netsh http show sslcert 2>$null)
-        $r.HttpSysSslBindings = @($ssl | Where-Object { $_ -match ':\s+\[?[\w\.\-\*:]+\]?:\d+\s*$' }).Count
+        foreach ($line in @(netsh http show sslcert 2>$null)) {
+            if ($line -match ':\s+\[?[\w\.\-\*:]+\]?:(\d+)\s*$') { $b = [pscustomobject]@{ Port = [int]$Matches[1]; H2Off = $false; QuicOff = $false }; $blocks += $b }
+            elseif ($b -and $line -match '(?i)Disable\s+HTTP2\s*:\s*Set\s*$') { $b.H2Off = $true }
+            elseif ($b -and $line -match '(?i)Disable\s+QUIC\s*:\s*Set\s*$') { $b.QuicOff = $true }
+        }
     } catch {}
+    $r.HttpSysSslBindings = $blocks.Count
+    function Test-PortH2H3([int]$Port) {
+        $pb = @($blocks | Where-Object Port -eq $Port)
+        $h2 = ($r.Http2 -eq 'On') -and ((-not $pb) -or ($pb | Where-Object { -not $_.H2Off }))
+        $h3 = ($r.Http3 -eq 'On') -and ((-not $pb) -or ($pb | Where-Object { -not $_.QuicOff }))
+        return [bool]($h2 -or $h3)
+    }
+    # Registered bindings can be stale (uninstalled software, IIS Express 44300-44399, stopped sites).
+    # HTTP.sys listens in the kernel, so its sockets belong to the System process (PID 4).
+    $r.ListenerCheck = [bool](Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue)
+    $sysListen = @()
+    if ($r.ListenerCheck) {
+        $sysListen = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object OwningProcess -eq 4 | ForEach-Object { [int]$_.LocalPort } | Select-Object -Unique)
+    }
+    $iisActive = @($iisHttpsPorts | Where-Object { ((-not $r.ListenerCheck) -or ($sysListen -contains $_)) -and $r.IISRunning -and (Test-PortH2H3 $_) } | Sort-Object -Unique)
+    $otherActive = @($blocks.Port | Select-Object -Unique | Where-Object { $iisHttpsPorts -notcontains $_ -and $sysListen -contains $_ -and (Test-PortH2H3 $_) } | Sort-Object)
+    $r.ListeningTlsPorts = $iisActive -join ','
+    $r.OtherTlsPorts = $otherActive -join ','
 
     # --- web.config scan (CVE-2026-105519 conditions, CVE-2026-145705 leak/RCE conditions) ---
     $snType = 'IISCheck.ShortPath' -as [type]
@@ -412,13 +475,23 @@ public static extern uint GetShortPathName(string lpszLongPath, System.Text.Stri
     $c = Get-CveTemplate 'CVE-2026-142748' 'NemesIIS (ASP.NET RCE)'
     $c.Installed = (($r.Components | ForEach-Object { "$($_.Family)=$($_.Version)" }) | Select-Object -Unique) -join '; '
     $c.FixedIn   = (($r.Components | ForEach-Object { "$($_.Family)=$($_.FixedIn)" }) | Select-Object -Unique) -join '; '
-    $c.Exposed   = $r.IISInstalled -and $r.ASPNETEnabled
-    $c.Details   = "IIS=$($r.IISInstalled) ASP.NET=$($r.ASPNETEnabled)"
+    # Exposed only if an UNPATCHED .NET family is reachable through IIS (4.x via v4.0 app pools, 3.5 via v2.0 app pools)
+    $unpatched = @($r.Components | Where-Object State -ne 'PATCHED')
+    $c.Exposed = if ($unpatched.Count) {
+        [bool](@($unpatched | Where-Object { ($_.Family -like '4.x*' -and $r.AspNet4Reachable) -or ($_.Family -like '3.5*' -and $r.AspNet2Reachable) }).Count)
+    } else { $r.AspNet4Reachable -or $r.AspNet2Reachable }
+    $c.Details   = "IIS installed=$($r.IISInstalled) running=$($r.IISRunning); ASP.NET reachable: 4.x=$($r.AspNet4Reachable) 3.5=$($r.AspNet2Reachable); app pool CLR: $(if ($r.AppPoolRuntimes) { $r.AppPoolRuntimes } else { '-' })"
     if ($r.Components.Count -eq 0) {
         $c.Status = 'NOT AFFECTED'; $c.Reason += '.NET Framework 3.5/4.x System.Web.dll not found.'
     } elseif ($r.Components | Where-Object State -ne 'PATCHED') {
-        if ($c.Exposed) { $c.Status = 'VULNERABLE'; $c.Reason += 'Unpatched System.Web.dll + IIS/ASP.NET enabled (remotely exploitable).' }
-        else { $c.Status = 'VULNERABLE (NOT EXPOSED)'; $c.Reason += 'Unpatched .NET Framework present but IIS/ASP.NET is not enabled. Patch anyway.' }
+        if ($c.Exposed) { $c.Status = 'VULNERABLE'; $c.Reason += 'Unpatched System.Web.dll and that ASP.NET version is reachable through IIS (.aspx handler + running app pool): remotely exploitable.' }
+        else {
+            $c.Status = 'VULNERABLE (NOT EXPOSED)'
+            $why = if (-not $r.IISInstalled) { 'IIS is not installed' } elseif (-not $r.IISRunning) { 'IIS (W3SVC) is not running' }
+                   elseif (-not $r.ASPNETEnabled) { 'IIS has no ASP.NET .aspx handler' }
+                   else { "no IIS application pool runs the unpatched .NET version (app pool CLR: $($r.AppPoolRuntimes))" }
+            $c.Reason += "Unpatched .NET Framework present, but $why. Patch anyway."
+        }
         if ($r.Components | Where-Object State -eq 'UNSUPPORTED') { $c.Reason += "Out-of-support .NET Framework 4.x ($($r.NetFx4Product)) receives no fix; upgrade to 4.8 or 4.8.1." }
         $c.Reason += 'Fix: December 2026 .NET Framework cumulative update for this OS, then reboot.'
         if ($r.PendingReboot) { $c.Reason += 'A reboot is pending. If the update was just installed, restart and run the check again.' }
@@ -463,13 +536,15 @@ public static extern uint GetShortPathName(string lpszLongPath, System.Text.Stri
     $c.Installed = $r.Build
     $formsRoots = @($r.WebConfigs | Group-Object Root | Where-Object {
         ($_.Group | Where-Object FormsAuth) -and ($_.Group | Where-Object AuthzDeny) } | ForEach-Object Name)
-    $c.Exposed = $r.IISInstalled -and $formsRoots.Count -gt 0
-    $c.Details = "IIS=$($r.IISInstalled); apps with Forms auth + authorization rules: $($formsRoots.Count)"
+    # Forms authentication only works when ASP.NET runs in IIS (handler + managed app pool)
+    $aspnetInIIS = $r.AspNet4Reachable -or $r.AspNet2Reachable
+    $c.Exposed = $aspnetInIIS -and $formsRoots.Count -gt 0
+    $c.Details = "IIS installed=$($r.IISInstalled) running=$($r.IISRunning); ASP.NET in IIS=$aspnetInIIS; apps with Forms auth + authorization rules: $($formsRoots.Count)"
     if ($formsRoots.Count) { $c.Details += " ($(($formsRoots | Select-Object -First 3) -join ', '))" }
     if (-not $fx) {
-        $c.Status = if ($r.IISInstalled) { 'NOT LISTED (EXPOSED)' } else { 'NOT LISTED' }
+        $c.Status = if ($c.Exposed) { 'NOT LISTED (EXPOSED)' } else { 'NOT LISTED' }
         $c.Reason += "OS build $($r.OSBuild) is not listed in the advisory (end-of-life or not covered). No fix is available for this OS."
-        if ($r.IISInstalled) { $c.Reason += 'IIS is installed: upgrade the OS or isolate the server.' }
+        if ($c.Exposed) { $c.Reason += 'Exploitation conditions are met: upgrade the OS or isolate the server.' }
     } else {
         $c.FixedIn = "$($fx.FixedIn) ($($fx.KB))"
         if ($fx.Patched) {
@@ -478,9 +553,15 @@ public static extern uint GetShortPathName(string lpszLongPath, System.Text.Stri
             if ($c.Exposed) {
                 $c.Status = 'VULNERABLE'
                 $c.Reason += 'Unpatched IIS + application(s) using ASP.NET Forms authentication with configuration-based access rules (exploitation conditions met). Actively exploited.'
-            } elseif ($r.IISInstalled) {
+            } elseif ($aspnetInIIS) {
                 $c.Status = 'VULNERABLE (NOT EXPOSED)'
                 $c.Reason += 'Unpatched IIS, but no web.config with Forms authentication + authorization rules was found. Verify applications whose configuration lives outside the IIS site folders.'
+            } elseif ($r.IISRunning) {
+                $c.Status = 'VULNERABLE (NOT EXPOSED)'
+                $c.Reason += 'Unpatched OS; IIS runs without ASP.NET (no .aspx handler or no managed app pool), so Forms authentication is not in use. Patch anyway.'
+            } elseif ($r.IISInstalled) {
+                $c.Status = 'VULNERABLE (NOT EXPOSED)'
+                $c.Reason += 'Unpatched OS; IIS is installed but the W3SVC service is not running. Patch anyway.'
             } else {
                 $c.Status = 'VULNERABLE (NOT EXPOSED)'
                 $c.Reason += 'Unpatched OS but IIS is not installed. Patch anyway.'
@@ -496,17 +577,19 @@ public static extern uint GetShortPathName(string lpszLongPath, System.Text.Stri
     $c = Get-CveTemplate 'CVE-2026-145705' 'iis2bleed (HTTP.sys memory disclosure)'
     $fx = Get-OsFix $T145705
     $c.Installed = $r.Build
-    $tlsListeners = $r.IISHttpsBindings + $r.HttpSysSslBindings
-    $h2h3 = ($r.Http2 -eq 'On') -or ($r.Http3 -eq 'On')
-    $c.Exposed = $h2h3 -and $tlsListeners -gt 0
+    # Exposed only if IIS serves HTTPS with HTTP/2 or HTTP/3 on a port HTTP.sys is actually listening on
+    $c.Exposed = [bool]$r.ListeningTlsPorts
+    $listenText = if ($r.ListeningTlsPorts) { $r.ListeningTlsPorts } else { 'none' }
+    if (-not $r.ListenerCheck) { $listenText += ' (listening sockets not checked)' }
     $leakable = @($r.WebConfigs | Where-Object { $_.ShortName -ne $false -and -not $_.RunAllManaged })
-    $rceCfg   = @($leakable | Where-Object ExplicitMachineKey)
-    $impact = if (-not $c.Exposed) { 'none (HTTP/2 and HTTP/3 off, or no HTTPS listener)' }
+    # The leaked machineKey leads to code execution only if ASP.NET runs in IIS (ViewState / forms tickets)
+    $rceCfg   = if ($r.AspNet4Reachable -or $r.AspNet2Reachable) { @($leakable | Where-Object ExplicitMachineKey) } else { @() }
+    $impact = if (-not $c.Exposed) { 'none (no IIS HTTPS port with HTTP/2 or HTTP/3 is listening)' }
               elseif ($rceCfg.Count) { 'CODE EXECUTION possible (explicit machineKey in leakable web.config)' }
               elseif ($leakable | Where-Object ConnStrings) { 'web.config leak incl. connection strings' }
               elseif ($leakable.Count) { 'web.config leak' }
               else { 'memory disclosure + DoS (BSOD)' }
-    $c.Details = "HTTP/2=$($r.Http2) HTTP/3=$($r.Http3) HTTPS bindings: IIS=$($r.IISHttpsBindings) http.sys=$($r.HttpSysSslBindings); leakable web.config=$($leakable.Count), with explicit machineKey=$($rceCfg.Count); impact: $impact"
+    $c.Details = "HTTP/2=$($r.Http2) HTTP/3=$($r.Http3); IIS HTTPS ports listening with HTTP/2-3: $listenText; other HTTP.sys HTTPS ports: $(if ($r.OtherTlsPorts) { $r.OtherTlsPorts } else { 'none' }); leakable web.config=$($leakable.Count), with explicit machineKey=$($rceCfg.Count); impact: $impact"
     if (-not $fx) {
         $c.Status = if ($c.Exposed) { 'NOT LISTED (EXPOSED)' } else { 'NOT LISTED' }
         if ($r.OSBuild -eq 14393) {
@@ -514,7 +597,7 @@ public static extern uint GetShortPathName(string lpszLongPath, System.Text.Stri
         } else {
             $c.Reason += "OS build $($r.OSBuild) is not listed in the advisory. No fix is available for this OS."
         }
-        if ($c.Exposed) { $c.Reason += 'HTTP/2 or HTTP/3 is enabled with HTTPS listeners: consider disabling HTTP/2 and HTTP/3 (EnableHttp2Tls=0, EnableHttp3=0, reboot).' }
+        if ($c.Exposed) { $c.Reason += 'IIS serves HTTPS with HTTP/2 or HTTP/3: consider disabling HTTP/2 and HTTP/3 (EnableHttp2Tls=0, EnableHttp3=0, reboot).' }
     } else {
         $c.FixedIn = "$($fx.FixedIn) ($($fx.KB))"
         if ($fx.Patched) {
@@ -522,10 +605,11 @@ public static extern uint GetShortPathName(string lpszLongPath, System.Text.Stri
         } else {
             if ($c.Exposed) {
                 $c.Status = 'VULNERABLE'
-                $c.Reason += "Unpatched HTTP.sys with HTTP/2 or HTTP/3 and HTTPS listeners. Impact: $impact."
+                $c.Reason += "Unpatched HTTP.sys and IIS serves HTTPS with HTTP/2 or HTTP/3 (port $listenText). Impact: $impact."
             } else {
                 $c.Status = 'VULNERABLE (NOT EXPOSED)'
-                $c.Reason += 'Unpatched HTTP.sys, but HTTP/2 and HTTP/3 are off or there is no HTTPS listener. Patch anyway.'
+                $c.Reason += 'Unpatched HTTP.sys, but IIS does not serve HTTPS with HTTP/2 or HTTP/3 on a listening port (registered bindings can be stale). Patch anyway.'
+                if ($r.OtherTlsPorts) { $c.Reason += "Non-IIS HTTP.sys HTTPS port(s) $($r.OtherTlsPorts) listen with HTTP/2-3. Not counted as exposed; the researchers note that any HTTP.sys service that serves files with range support can be affected, so verify that service." }
             }
             $c.Reason += "Fix: install $($fx.KB) (8 December) or the out-of-band update, then reboot. Interim: disable HTTP/2 and HTTP/3."
             if ($r.PendingReboot) { $c.Reason += 'A reboot is pending. If the update was just installed, the new build is applied at reboot: restart and run the check again.' }
@@ -688,7 +772,7 @@ if ($ComputerName) {
             $msg = if ($err) { $err.Exception.Message } else { 'Remote scan failed (WinRM/credentials/firewall).' }
             $ip = try { (@([System.Net.Dns]::GetHostAddresses($cn) | Where-Object AddressFamily -eq 'InterNetwork' | ForEach-Object { "$_" }) | Select-Object -Unique) -join ', ' } catch { '' }
             $results += [pscustomobject]@{
-                Host = $cn; IPAddress = $ip; OS = $null; Build = $null; IISInstalled = $null; ASPNETEnabled = $null; NetFx4Product = $null; NetFx4Release = $null
+                Host = $cn; IPAddress = $ip; OS = $null; Build = $null; IISInstalled = $null; IISRunning = $null; ASPNETEnabled = $null; AspNet4Reachable = $null; AspNet2Reachable = $null; AppPoolRuntimes = $null; ListenerCheck = $null; ListeningTlsPorts = $null; OtherTlsPorts = $null; NetFx4Product = $null; NetFx4Release = $null
                 NetFx35Present = $null; Http2 = $null; Http3 = $null; IISHttpsBindings = $null; HttpSysSslBindings = $null
                 Components = @(); WebConfigs = @(); PendingReboot = $null; IoC = @(); Overall = 'UNREACHABLE'
                 CVEs = @($CveIds | ForEach-Object { [pscustomobject]@{ CVE = $_; Name = $CveNames[$_]; Status = 'UNREACHABLE'; Exposed = $null; Installed = $null; FixedIn = $null; Details = $null; Reason = @($msg) } })
@@ -767,9 +851,11 @@ if ($OverallOnly) {
         Write-Host '=== IIS December 2026 CVE check ===' -ForegroundColor Cyan
         Write-Host ("Host          : {0}" -f (Get-HostLabel $res))
         Write-Host ("OS            : {0} (build {1})" -f $res.OS, $res.Build)
-        Write-Host ("IIS / ASP.NET : {0} / {1}" -f $res.IISInstalled, $res.ASPNETEnabled)
+        Write-Host ("IIS / ASP.NET : installed={0} running={1} / reachable 4.x={2} 3.5={3} (app pool CLR: {4})" -f $res.IISInstalled, $res.IISRunning, $res.AspNet4Reachable, $res.AspNet2Reachable, $res.AppPoolRuntimes)
         Write-Host ("NET 4.x / 3.5 : {0} (Release {1}) / {2}" -f $res.NetFx4Product, $res.NetFx4Release, $res.NetFx35Present)
-        Write-Host ("HTTP/2 / 3    : {0} / {1}   HTTPS bindings: IIS={2} http.sys={3}" -f $res.Http2, $res.Http3, $res.IISHttpsBindings, $res.HttpSysSslBindings)
+        $lt = if ($res.ListeningTlsPorts) { $res.ListeningTlsPorts } else { 'none' }; if (-not $res.ListenerCheck) { $lt += ' (not checked)' }
+        $ot = if ($res.OtherTlsPorts) { $res.OtherTlsPorts } else { 'none' }
+        Write-Host ("HTTP/2 / 3    : {0} / {1}   IIS HTTPS listening: {2}   other HTTP.sys HTTPS: {3}" -f $res.Http2, $res.Http3, $lt, $ot)
         Write-Host ("web.config    : {0} scanned" -f @($res.WebConfigs).Count)
         Write-Host ("Reboot pend.  : {0}" -f $res.PendingReboot)
 
