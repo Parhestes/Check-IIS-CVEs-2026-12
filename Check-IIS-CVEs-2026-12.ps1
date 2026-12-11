@@ -44,8 +44,9 @@
       11 = VULNERABLE (NOT EXPOSED)
       12 = PATCHED (REBOOT PENDING)
       13 = UNKNOWN / NOT LISTED (OS not in the advisory, and exposed)
-      14 = UNREACHABLE (remote host could not be scanned, -ComputerName only)
+      14 = UNREACHABLE (remote host could not be scanned, -ComputerName / -ComputerListFile only)
       20 = IoC found (only with -Hunt, overrides the others)
+    Output switches, if several are given: -OverallOnly > -Summary > -Json > full console output.
 #>
 [CmdletBinding()]
 param(
@@ -196,8 +197,8 @@ function Show-FleetSummary($Rows) {
             'VULNERABLE' = @($g | Where-Object Status -eq 'VULNERABLE').Count
             'NOT EXPOSED' = @($g | Where-Object Status -eq 'VULNERABLE (NOT EXPOSED)').Count
             'NO FIX (EXPOSED)' = @($g | Where-Object Status -eq 'NOT LISTED (EXPOSED)').Count
-            'PATCHED' = @($g | Where-Object { $_.Status -like 'PATCHED*' -or $_.Status -in 'NOT AFFECTED', 'NOT LISTED' }).Count
-            'UNREACHABLE' = @($g | Where-Object Status -in 'UNREACHABLE', 'UNKNOWN').Count
+            'PATCHED / N/A' = @($g | Where-Object { $_.Status -like 'PATCHED*' -or $_.Status -in 'NOT AFFECTED', 'NOT LISTED' }).Count
+            'UNREACHABLE / UNKNOWN' = @($g | Where-Object Status -in 'UNREACHABLE', 'UNKNOWN').Count
         }
     }
     $matrix | Format-Table -AutoSize | Out-String -Width 300 | Write-Host
@@ -215,9 +216,14 @@ function Show-FleetSummary($Rows) {
 
 # --- Merge mode: combine per-host CSV files from -OutputPath into one report ---
 if ($MergeResults) {
-    $files = Get-ChildItem -Path $MergeResults -Filter *.csv -File -ErrorAction SilentlyContinue
+    $reportFull = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportPath)
+    # Skip a previous report written into the same folder
+    $files = Get-ChildItem -Path $MergeResults -Filter *.csv -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -ne $reportFull -and $_.Name -notlike '*_summary.csv' }
     if (-not $files) { Write-Output "No CSV files found in '$MergeResults'"; exit 2 }
-    $rows = @($files | ForEach-Object { Import-Csv $_.FullName })
+    # Only rows produced by this script (one row per host and CVE)
+    $rows = @($files | ForEach-Object { Import-Csv $_.FullName } | Where-Object { $_.PSObject.Properties['CVE'] -and $_.CVE -in $CveIds })
+    if (-not $rows) { Write-Output "No result rows of this script found in '$MergeResults'"; exit 2 }
     Show-FleetSummary $rows
     $out = Write-IISReport $rows $ReportPath
     if ($out) { Write-Host "Full report: $out" -ForegroundColor Green }
@@ -728,7 +734,7 @@ if ($OutputPath) {
             if ($PSVersionTable.PSVersion.Major -lt 6) { $csv.NoTypeInformation = $true }
             $h.Group | Export-Csv @csv
         } catch {
-            Write-Output "WARNING: could not write result to '$OutputPath': $($_.Exception.Message)"
+            Write-Warning "Could not write result to '$OutputPath': $($_.Exception.Message)"
         }
     }
 }
