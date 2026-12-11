@@ -18,14 +18,14 @@ A PowerShell script that checks Windows hosts for the three IIS vulnerabilities 
 
 Crafted characters in the URL path inject code into the source that ASP.NET compiles. The exploit uses `.aspx` files that exist on every standard Windows install, so no custom application is needed.
 
-**Exploitable when:** `System.Web.dll` of .NET Framework 3.5 or 4.x is unpatched **and** IIS with the ASP.NET feature is enabled.
+**Exploitable when:** `System.Web.dll` of .NET Framework 3.5 or 4.x is unpatched **and** that ASP.NET version is reachable through IIS: IIS is running, `.aspx` pages are mapped to ASP.NET, and an application pool runs the matching CLR (`v4.0` for 4.x, `v2.0` for 3.5).
 **Not affected:** .NET 5+ (.NET Core), ASP.NET Core, classic ASP.
 
 ### CVE-2026-105519: IIS access restriction bypass (out-of-band)
 
 Improper resolution of path equivalence (CWE-41) lets an unauthenticated attacker bypass application access restrictions. Depending on the application, the result is information disclosure, access to protected functionality, denial of service, or remote code execution. Microsoft released the fix out-of-band because it is actively exploited.
 
-**Exploitable when:** the OS build is below the fixed build **and** IIS hosts an application that uses **ASP.NET Forms authentication** (`<authentication mode="Forms">`) **and** configuration-based access restrictions on a protected endpoint (`<authorization>` / `<deny>` rules in `web.config`).
+**Exploitable when:** the OS build is below the fixed build **and** IIS runs ASP.NET **and** hosts an application that uses **ASP.NET Forms authentication** (`<authentication mode="Forms">`) **and** configuration-based access restrictions on a protected endpoint (`<authorization>` / `<deny>` rules in `web.config`).
 
 ### CVE-2026-145705: iis2bleed (HTTP.sys out-of-bounds read)
 
@@ -46,7 +46,7 @@ HTTP/2 is enabled by default for HTTPS on IIS 10. Not only IIS is affected: any 
 | | CVE-2026-142748 | CVE-2026-105519 | CVE-2026-145705 |
 |---|---|---|---|
 | **Patched?** | `System.Web.dll` file version | OS build (`CurrentBuild.UBR`) or installed KB | OS build or installed KB |
-| **Exposed?** | IIS + ASP.NET feature enabled | IIS + `web.config` with Forms authentication **and** `<authorization>`/`<deny>` rules in the same application | HTTP/2 or HTTP/3 on + HTTPS bindings (IIS and `netsh http show sslcert`) |
+| **Exposed?** | Per unpatched .NET family: IIS (`W3SVC`) **running** + a `*.aspx` handler for that CLR in `applicationHost.config` + an application pool used by a site/app that runs that CLR (`v4.0` → 4.x, `v2.0` → 3.5) | ASP.NET reachable in IIS (as for CVE-2026-142748) + `web.config` with Forms authentication **and** `<authorization>`/`<deny>` rules in the same application | An **IIS** HTTPS binding whose port HTTP.sys is **actually listening on** (System process, PID 4) **and** HTTP/2 or HTTP/3 enabled for that binding (global switch and per-binding `Disable HTTP2` / `Disable QUIC` flags) |
 | **Impact detail** | – | Which applications meet the conditions | Which `web.config` files can leak, and whether an explicit `machineKey` makes code execution possible |
 | **IoC hunt (`-Hunt`)** | URL patterns in IIS/HTTPERR logs, generated sources in `Temporary ASP.NET Files` | Microsoft Defender detections (`Exploit:Win32/IISMemLeak.BT`) | `404` on an 8.3 short name followed by `206` to the same client, bugcheck `0x3B`/`0x12E` events |
 
@@ -278,7 +278,7 @@ OVERALL [WEB01 (10.10.20.15)] : VULNERABLE
 | Status | Meaning | Action |
 |---|---|---|
 | `VULNERABLE` | Unpatched and the exploitation conditions are met | **Patch and reboot right away.** Run with `-Hunt`. |
-| `VULNERABLE (NOT EXPOSED)` | Unpatched, but the conditions are not met (for example no IIS, no Forms authentication, HTTP/2 off) | Patch in the normal cycle |
+| `VULNERABLE (NOT EXPOSED)` | **The patch is missing**, but the exploitation conditions are not met on this host (for example IIS not installed or not running, ASP.NET not serving `.aspx`, no matching app pool, no Forms authentication, no IIS HTTPS port with HTTP/2 or HTTP/3) | Patch in the normal cycle. Counts as "vulnerable" for patch compliance (Microsoft, Tenable), not as exploitable. |
 | `NOT LISTED (EXPOSED)` | The OS is not in the advisory (end-of-life, or Server 2016 for CVE-2026-145705), so no fix is available, and the exposure conditions are met | Upgrade or isolate the server. For CVE-2026-145705, consider disabling HTTP/2 and HTTP/3. |
 | `NOT LISTED` | The OS is not in the advisory and not exposed | Monitor; plan an OS upgrade |
 | `PATCHED (REBOOT PENDING)` | .NET files are patched but the server has not restarted (CVE-2026-142748) | Reboot |
@@ -308,9 +308,9 @@ When several hosts are scanned in one run, the most severe code is returned.
 === IIS December 2026 CVE check ===
 Host          : WEB01 (10.10.20.15)
 OS            : Windows Server 2022 Standard 21H2 (build 20348.5900)
-IIS / ASP.NET : True / True
+IIS / ASP.NET : installed=True running=True / reachable 4.x=True 3.5=False (app pool CLR: v4.0)
 NET 4.x / 3.5 : 4.8.1 (Release 533509) / False
-HTTP/2 / 3    : On / Default   HTTPS bindings: IIS=1 http.sys=1
+HTTP/2 / 3    : On / Default   IIS HTTPS listening: 443   other HTTP.sys HTTPS: none
 web.config    : 3 scanned
 Reboot pend.  : False
 
@@ -321,11 +321,11 @@ CVE-2026-105519 IIS access bypass / RCE (OOB)          VULNERABLE 20348.5900    
 CVE-2026-145705 iis2bleed (HTTP.sys memory disclosure) VULNERABLE 20348.5900             20348.6016 (KB5133464)
 
 [CVE-2026-105519] IIS access bypass / RCE (OOB): VULNERABLE
-  Details: IIS=True; apps with Forms auth + authorization rules: 1 (D:\sites\app1)
+  Details: IIS installed=True running=True; ASP.NET in IIS=True; apps with Forms auth + authorization rules: 1 (D:\sites\app1)
   - Unpatched IIS + application(s) using ASP.NET Forms authentication with configuration-based access rules (exploitation conditions met). Actively exploited.
   - Fix: install the 10 December 2026 out-of-band update KB5143584 (cumulative, includes the 8 December fixes), then reboot.
 [CVE-2026-145705] iis2bleed (HTTP.sys memory disclosure): VULNERABLE
-  Details: HTTP/2=On HTTP/3=Default HTTPS bindings: IIS=1 http.sys=1; leakable web.config=1, with explicit machineKey=1; impact: CODE EXECUTION possible (explicit machineKey in leakable web.config)
+  Details: HTTP/2=On HTTP/3=Default; IIS HTTPS ports listening with HTTP/2-3: 443; other HTTP.sys HTTPS ports: none; leakable web.config=1, with explicit machineKey=1; impact: CODE EXECUTION possible (explicit machineKey in leakable web.config)
   ...
 OVERALL       : VULNERABLE
   CVE-2026-142748  NemesIIS (ASP.NET RCE)                   : VULNERABLE
@@ -352,7 +352,12 @@ OVERALL       : VULNERABLE
 
 - **CVE-2026-105519 conditions:** detection is based on the `web.config` files in the IIS site and application folders. Applications whose configuration lives elsewhere, or that are configured in `applicationHost.config` `<location>` sections, may be missed. In that case the CVE is reported as `VULNERABLE (NOT EXPOSED)` even though it may be exploitable. Treat that status on IIS hosts as "verify", not "safe".
 - **CVE-2026-145705 exposure:** the script checks the global HTTP.sys switches. Per-site "Disable HTTP/2" binding flags are not evaluated, so a host can be reported as exposed when HTTP/2 is turned off per site. HTTP/3 is reported as `Default` when the registry value is absent.
-- **CVE-2026-145705 listeners:** every HTTPS binding registered in HTTP.sys counts as a listener, not only IIS sites. Examples: WinRM over HTTPS, Remote Desktop Gateway, ADFS. A host without IIS can therefore be reported as exposed. This is intentional, because any HTTP/2 service on HTTP.sys can be affected. The `Details` column shows how many bindings were counted for IIS and for HTTP.sys; `netsh http show sslcert` lists them.
+- **Exposure is strict, to avoid false positives.** It counts only conditions that make the CVE exploitable on that host:
+  - **IIS must be running.** An installed but stopped `W3SVC` is `NOT EXPOSED`.
+  - **ASP.NET must actually serve `.aspx` pages.** The ".NET Extensibility" feature alone does not count; many IIS roles install it. App pools set to "No Managed Code" do not count. An unpatched .NET 3.5 does not count if no app pool runs CLR `v2.0`.
+  - **CVE-2026-145705 counts IIS HTTPS bindings only.** Registered bindings that nothing listens on are ignored: stale `netsh http show sslcert` entries, IIS Express ports 44300–44399, stopped sites. So are bindings with HTTP/2 and QUIC disabled. Non-IIS HTTP.sys HTTPS listeners, such as WinRM over HTTPS, are **reported in `Details`/`Reason` but not counted as exposed**. The researchers say any HTTP.sys service that serves files with range support can be affected, so review those hosts manually.
+  - The per-binding `Disable HTTP2` / `Disable QUIC` flags are read from English `netsh` output. On localized Windows they may not be recognized, and the binding then counts as HTTP/2-enabled.
+  - If `Get-NetTCPConnection` is not available, listening sockets are not checked, and every IIS HTTPS binding counts (`not checked` in `Details`).
 - **Pending reboot:** the indicator also uses `PendingFileRenameOperations`, which other software sets as well. `Reboot pend. : True` does not always mean that an update is waiting.
 - **8.3 short names:** if they cannot be determined, the file is counted as leakable (conservative). Short names show as `?` in the table.
 - **Hotpatch hosts:** detection relies on the installed hotpatch KB, as reported by `Get-HotFix`.
