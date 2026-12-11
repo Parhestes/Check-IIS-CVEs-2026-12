@@ -8,7 +8,7 @@ A PowerShell script that checks Windows hosts for the three IIS vulnerabilities 
 | [CVE-2026-105519](https://www.cve.org/CVERecord?id=CVE-2026-105519) | IIS OOB | IIS (Windows) | 8.1 (MS: Critical) | 🔴 Yes | Windows **out-of-band** update (10 Dec) |
 | [CVE-2026-145705](https://www.cve.org/CVERecord?id=CVE-2026-145705) | iis2bleed | HTTP.sys (Windows) | 7.5 | Not yet (details public) | Windows update (8 Dec) or the OOB update |
 
-> **Safe to run:** All checks are read-only. The script does **not** send exploit payloads and does **not** change the system configuration. It writes files only when you use `-OutputPath` or `-MergeResults`.
+> **Safe to run:** All checks are read-only. The script does **not** send exploit payloads and does **not** change the system configuration. It writes files only when you ask for them: per-host CSV files with `-OutputPath`, and a report with `-ReportPath`, `-ComputerListFile` or `-MergeResults`.
 
 > A fully protected IIS host needs **two** updates: the **.NET Framework** December update **and** the **Windows out-of-band** update of 10 December. Then a reboot. The 8 December Windows update alone fixes CVE-2026-145705 but **not** CVE-2026-105519.
 
@@ -89,13 +89,29 @@ The OOB update is cumulative and also contains the 8 December fixes. Hotpatch ho
 | 3.5 on Server 2019 / Windows 10 1809 | `2.0.50727.9077` |
 | 3.5 on all newer versions | `2.0.50727.9192` |
 
-The .NET KB depends on the OS and the installed .NET version. See the NemesIIS checker README or the [December 2026 .NET Framework release notes](https://learn.microsoft.com/en-us/dotnet/framework/release-notes/2026/12-08-december-cumulative-update).
+The KB depends on the OS and the installed .NET version. On Windows 10 1809, 21H2, 22H2 and Server 2019 / 2022, Windows Update and WSUS offer an OS-level "umbrella" KB. That KB installs the version-specific KB, which is the one listed as installed on the host.
+
+| OS | Installed .NET | KB |
+|---|---|---|
+| Server 2016 / Windows 10 1607 | 3.5 + 4.6.2 – 4.7.2 | KB5134786 |
+| Server 2016 / Windows 10 1607 | 4.8 | KB5137295 |
+| Server 2019 / Windows 10 1809 (umbrella KB5139772) | 3.5 + 4.7.2 | KB5137290 |
+| Server 2019 / Windows 10 1809 (umbrella KB5139772) | 3.5 + 4.8 | KB5137289 |
+| Server 2022 (umbrella KB5139776) | 3.5 + 4.8 | KB5137287 |
+| Server 2022 (umbrella KB5139776) | 3.5 + 4.8.1 | KB5137284 |
+| Server 2025, Windows 11 24H2 / 25H2 | 3.5 + 4.8.1 | KB5137282 |
+| Windows 10 21H2 / 22H2 (umbrella KB5139806 / KB5139773) | 3.5 + 4.8 | KB5137288 |
+| Windows 10 21H2 / 22H2 (umbrella KB5139806 / KB5139773) | 3.5 + 4.8.1 | KB5137285 |
+| Windows 11 26H1 | 3.5 / 4.8.1 | KB5138063 / KB5137297 |
+| Windows 11 26H2 | 3.5 + 4.8.1 | KB5137299 |
+
+Source: [December 2026 .NET Framework release notes](https://learn.microsoft.com/en-us/dotnet/framework/release-notes/2026/12-08-december-cumulative-update).
 
 ## Requirements
 
 - Windows PowerShell 5.1 or PowerShell 7+
 - Administrator rights (or `SYSTEM`)
-- WinRM access to the target hosts (only needed for `-ComputerName`)
+- WinRM access to the target hosts (only needed for `-ComputerName` / `-ComputerListFile`)
 - For agent-based mass scans: a file share where `Domain Computers` can write (only needed for `-OutputPath` on a UNC path)
 
 ## Usage
@@ -138,7 +154,9 @@ powershell.exe -ExecutionPolicy Bypass -File .\Check-IIS-CVEs-2026-12.ps1
 | `-DetailedExitCodes` | Return a different exit code for each status (see [Exit codes](#exit-codes)). |
 | `-OutputPath <path>` | Write one CSV per host (`<HOST>.csv`, one row per CVE) to this folder or UNC share. |
 | `-ReportPath <path>` | Write one combined report for all scanned hosts. `.xlsx` → Excel workbook, `.csv` → CSV files (see [Report](#report)). Works for scans and for `-MergeResults`. Default with `-ComputerListFile` or `-MergeResults`: `.\IIS-CVE-Report_<yyyyMMdd_HHmm>.xlsx`. |
-| `-MergeResults <path>` | Merge mode: does not scan. Combines all per-host CSV files in this folder into one report and prints a fleet summary. |
+| `-MergeResults <path>` | Merge mode: does not scan. Combines all per-host CSV files in this folder into one report and prints a fleet summary. A previous report in the same folder and CSV files from other tools are skipped. |
+
+If several output switches are given, only one is used, in this order: `-OverallOnly`, `-Summary`, `-Json`, full console output.
 
 ## Mass scanning
 
@@ -163,11 +181,11 @@ IIS-2026-12 | WEB02 (10.10.20.16) | OVERALL=PATCHED | CVE-2026-142748=PATCHED | 
 === IIS December 2026 CVEs - Fleet summary ===
 Hosts reported : 2
 
-CVE             Name                                   VULNERABLE NOT EXPOSED NO FIX (EXPOSED) PATCHED UNREACHABLE
----             ----                                   ---------- ----------- ---------------- ------- -----------
-CVE-2026-142748 NemesIIS (ASP.NET RCE)                          0           0                0       2           0
-CVE-2026-105519 IIS access bypass / RCE (OOB)                   1           0                0       1           0
-CVE-2026-145705 iis2bleed (HTTP.sys memory disclosure)          0           0                0       2           0
+CVE             Name                                   VULNERABLE NOT EXPOSED NO FIX (EXPOSED) PATCHED / N/A UNREACHABLE / UNKNOWN
+---             ----                                   ---------- ----------- ---------------- ------------- ---------------------
+CVE-2026-142748 NemesIIS (ASP.NET RCE)                          0           0                0             2                     0
+CVE-2026-105519 IIS access bypass / RCE (OOB)                   1           0                0             1                     0
+CVE-2026-145705 iis2bleed (HTTP.sys memory disclosure)          0           0                0             2                     0
 
 Exposed and vulnerable hosts : 1
 
@@ -188,6 +206,8 @@ web01.corp.local
 web02.corp.local   # payment portal
 web03
 ```
+
+Use host names rather than IP addresses. By default, WinRM authenticates with Kerberos, which needs a name. For IP addresses, the targets must be in the WinRM `TrustedHosts` list or reachable over WinRM HTTPS.
 
 **CSV file (`.csv`):** the host name is taken from the first column named `ComputerName`, `Host`, `HostName`, `DNSHostName`, `Name` or `Server`. If none of these exists, the first column is used. Other columns are ignored, so a CMDB or Active Directory export can be used as-is:
 
@@ -332,6 +352,8 @@ OVERALL       : VULNERABLE
 
 - **CVE-2026-105519 conditions:** detection is based on the `web.config` files in the IIS site and application folders. Applications whose configuration lives elsewhere, or that are configured in `applicationHost.config` `<location>` sections, may be missed. In that case the CVE is reported as `VULNERABLE (NOT EXPOSED)` even though it may be exploitable. Treat that status on IIS hosts as "verify", not "safe".
 - **CVE-2026-145705 exposure:** the script checks the global HTTP.sys switches. Per-site "Disable HTTP/2" binding flags are not evaluated, so a host can be reported as exposed when HTTP/2 is turned off per site. HTTP/3 is reported as `Default` when the registry value is absent.
+- **CVE-2026-145705 listeners:** every HTTPS binding registered in HTTP.sys counts as a listener, not only IIS sites. Examples: WinRM over HTTPS, Remote Desktop Gateway, ADFS. A host without IIS can therefore be reported as exposed. This is intentional, because any HTTP/2 service on HTTP.sys can be affected. The `Details` column shows how many bindings were counted for IIS and for HTTP.sys; `netsh http show sslcert` lists them.
+- **Pending reboot:** the indicator also uses `PendingFileRenameOperations`, which other software sets as well. `Reboot pend. : True` does not always mean that an update is waiting.
 - **8.3 short names:** if they cannot be determined, the file is counted as leakable (conservative). Short names show as `?` in the table.
 - **Hotpatch hosts:** detection relies on the installed hotpatch KB, as reported by `Get-HotFix`.
 - **Hunting:** the `w3wp.exe` child process check is point-in-time. The log and event patterns are leads, not confirmed indicators.
